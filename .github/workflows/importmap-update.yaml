@@ -9,7 +9,8 @@ name: "Importmap Update"
 #
 # The framework.asset_mapper.minimum_release_age option makes importmap:update
 # skip versions published too recently (compromised releases are usually
-# detected and removed within hours or days).
+# detected and removed within hours or days). --target=compatible keeps the
+# updates within the current major version, like Composer's caret constraints.
 
 on:
     schedule:
@@ -47,11 +48,18 @@ jobs:
             - name: "Install dependencies"
               run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
 
+            # --target comes from https://github.com/symfony/symfony/pull/68667,
+            # not merged yet: remove this step once the application uses it
+            - name: "Apply symfony/symfony#68667"
+              run: git apply --directory=vendor/symfony/asset-mapper patches/symfony-asset-mapper-68667.patch
+
             - name: "Audit the current packages"
               run: php bin/console importmap:audit > "$RUNNER_TEMP/audit-before.txt" 2>&1 || true
 
             - name: "Update the packages"
-              run: php bin/console importmap:update --no-interaction --no-ansi
+              run: |
+                  cp importmap.php "$RUNNER_TEMP/importmap.before.php"
+                  php bin/console importmap:update --target=compatible --no-interaction --no-ansi
 
             - name: "Build the pull request"
               id: diff
@@ -69,27 +77,23 @@ jobs:
                   count() { grep -oE '[0-9]+ vulnerabilit' "$1" | grep -oE '[0-9]+' || echo 0; }
                   before=$(count "$RUNNER_TEMP/audit-before.txt"); after=$(count "$RUNNER_TEMP/audit-after.txt")
                   echo "fixes-advisories=$([ "$after" -lt "$before" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+                  summary() { grep -E 'vulnerabilit' "$1" | tail -1 | sed -E 's/^ +//'; }
                   {
-                      echo 'Runs `php bin/console importmap:update`. Versions newer than'
-                      echo 'the `minimum_release_age` option are skipped.'
+                      echo 'Runs `php bin/console importmap:update --target=compatible`:'
+                      echo 'updates stay within the current major version and skip versions'
+                      echo 'younger than the `minimum_release_age` option.'
                       echo
-                      echo '## Changes'
+                      php .github/scripts/importmap-changes.php "$RUNNER_TEMP/importmap.before.php" importmap.php
                       echo
-                      echo '```diff'
-                      cat "$RUNNER_TEMP/importmap-update/importmap.patch"
-                      echo '```'
+                      echo "**importmap:audit**: before: $(summary "$RUNNER_TEMP/audit-before.txt") / after: $(summary "$RUNNER_TEMP/audit-after.txt")"
                       echo
-                      echo '## `importmap:audit` before'
-                      echo
-                      echo '```'
-                      cat "$RUNNER_TEMP/audit-before.txt"
-                      echo '```'
-                      echo
-                      echo '## `importmap:audit` after'
+                      echo '<details><summary>Audit details</summary>'
                       echo
                       echo '```'
                       cat "$RUNNER_TEMP/audit-after.txt"
                       echo '```'
+                      echo
+                      echo '</details>'
                   } > "$RUNNER_TEMP/importmap-update/body.md"
 
             - name: "Upload the pull request"

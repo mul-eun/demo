@@ -1,0 +1,311 @@
+diff --git a/Command/ImportMapUpdateCommand.php b/Command/ImportMapUpdateCommand.php
+index 777c65f3cc081..acd61ad79af5b 100644
+--- a/Command/ImportMapUpdateCommand.php
++++ b/Command/ImportMapUpdateCommand.php
+@@ -13,11 +13,13 @@
+ 
+ use Symfony\Component\AssetMapper\ImportMap\ImportMapEntry;
+ use Symfony\Component\AssetMapper\ImportMap\ImportMapManager;
++use Symfony\Component\AssetMapper\ImportMap\ImportMapUpdateTarget;
+ use Symfony\Component\AssetMapper\ImportMap\ImportMapVersionChecker;
+ use Symfony\Component\Console\Attribute\AsCommand;
+ use Symfony\Component\Console\Command\Command;
+ use Symfony\Component\Console\Input\InputArgument;
+ use Symfony\Component\Console\Input\InputInterface;
++use Symfony\Component\Console\Input\InputOption;
+ use Symfony\Component\Console\Output\OutputInterface;
+ use Symfony\Component\Console\Style\SymfonyStyle;
+ 
+@@ -40,15 +42,28 @@ protected function configure(): void
+     {
+         $this
+             ->addArgument('packages', InputArgument::IS_ARRAY | InputArgument::OPTIONAL, 'List of packages\' names')
++            ->addOption('target', null, InputOption::VALUE_REQUIRED, 'Allowed updates: patch, minor, latest or compatible (defaults to latest until Symfony 9.0)', null, array_column(ImportMapUpdateTarget::cases(), 'value'))
+             ->setHelp(<<<'EOT'
+-                The <info>%command.name%</info> command will update all from the 3rd part packages
+-                in <comment>importmap.php</comment> to their latest version, including downloaded packages.
++                The <info>%command.name%</info> command updates third-party packages in <comment>importmap.php</comment>.
+ 
+-                   <info>%command.invocation%</info>
++                    <info>%command.invocation% --target=compatible</info>
+ 
+                 Or specific packages only:
+ 
+-                    <info>%command.invocation% <packages></info>
++                    <info>%command.invocation% --target=patch <packages></info>
++
++                The target controls which versions can be selected:
++
++                  * <comment>patch</comment>: patch releases within the installed minor version;
++                  * <comment>minor</comment>: minor and patch releases within the installed major version;
++                  * <comment>latest</comment>: the latest version, including major releases;
++                  * <comment>compatible</comment>: releases allowed by a Composer-style caret constraint based on the installed version.
++
++                For example, <comment>compatible</comment> allows 1.x updates for 1.2.3, 0.2.x updates for 0.2.3, and keeps 0.0.3 at that version.
++                The minimum release age applies to every target.
++
++                Omitting <comment>--target</comment> is deprecated.
++                It defaults to <comment>latest</comment> until Symfony 9.0, when it will default to <comment>compatible</comment>.
+                 EOT
+             )
+         ;
+@@ -57,9 +72,10 @@ protected function configure(): void
+     protected function execute(InputInterface $input, OutputInterface $output): int
+     {
+         $packages = $input->getArgument('packages');
+-
+         $io = new SymfonyStyle($input, $output);
+-        $updatedPackages = $this->importMapManager->update($packages);
++        $targetName = $input->getOption('target');
++        $target = $this->parseTarget($targetName, $io);
++        $updatedPackages = $this->importMapManager->update($packages, $target);
+ 
+         $this->renderVersionProblems($this->importMapVersionChecker, $output);
+ 
+@@ -75,4 +91,16 @@ protected function execute(InputInterface $input, OutputInterface $output): int
+ 
+         return Command::SUCCESS;
+     }
++
++    private function parseTarget(?string $target, SymfonyStyle $io): ImportMapUpdateTarget
++    {
++        if (null === $target) {
++            trigger_deprecation('symfony/asset-mapper', '8.3', 'Not passing the "--target" option to the "importmap:update" command is deprecated. Its default will change from "latest" to "compatible" in Symfony 9.0.');
++            $io->warning('Not passing "--target" is deprecated. Pass "--target=latest" to keep the current behavior or "--target=compatible" to adopt the Symfony 9.0 default.');
++
++            return ImportMapUpdateTarget::LATEST;
++        }
++
++        return ImportMapUpdateTarget::tryFrom($target) ?? throw new \InvalidArgumentException(\sprintf('Invalid update target "%s". Expected "patch", "minor", "latest" or "compatible".', $target));
++    }
+ }
+diff --git a/ImportMap/ImportMapManager.php b/ImportMap/ImportMapManager.php
+index 6bc8bb7fcb21a..c2cf0dca31786 100644
+--- a/ImportMap/ImportMapManager.php
++++ b/ImportMap/ImportMapManager.php
+@@ -57,13 +57,13 @@ public function remove(array $packages): void
+     }
+ 
+     /**
+-     * Updates either all existing packages or the specified ones to the latest version.
++     * Updates either all existing packages or the specified ones to the latest version allowed by the target.
+      *
+      * @return ImportMapEntry[]
+      */
+-    public function update(array $packages = []): array
++    public function update(array $packages = [], ImportMapUpdateTarget $target = ImportMapUpdateTarget::LATEST): array
+     {
+-        return $this->updateImportMapConfig(true, [], [], $packages);
++        return $this->updateImportMapConfig(true, [], [], $packages, $target);
+     }
+ 
+     /**
+@@ -91,7 +91,7 @@ public static function parsePackageName(string $packageName): ?array
+      *
+      * @return ImportMapEntry[]
+      */
+-    private function updateImportMapConfig(bool $update, array $packagesToRequire, array $packagesToRemove, array $packagesToUpdate): array
++    private function updateImportMapConfig(bool $update, array $packagesToRequire, array $packagesToRemove, array $packagesToUpdate, ImportMapUpdateTarget $target = ImportMapUpdateTarget::LATEST): array
+     {
+         $currentEntries = $this->importMapConfigReader->getEntries();
+         $entriesToRemove = [];
+@@ -112,10 +112,8 @@ private function updateImportMapConfig(bool $update, array $packagesToRequire, a
+         $removedEntries = [];
+ 
+         if ($update) {
+-            // Only consult the update checker when a minimum release age is configured;
+-            // otherwise keep the previous behavior and let the resolver pick the latest version.
+-            $minimumReleaseAgeEnabled = $this->updateChecker && 0 < $this->updateChecker->getMinimumReleaseAge();
+-            $updates = $minimumReleaseAgeEnabled ? $this->updateChecker->getAvailableUpdates($packagesToUpdate) : [];
++            $checkVersions = ImportMapUpdateTarget::LATEST !== $target || ($this->updateChecker && 0 < $this->updateChecker->getMinimumReleaseAge());
++            $updates = $checkVersions ? ($this->updateChecker ?? new ImportMapUpdateChecker($this->importMapConfigReader))->getAvailableUpdates($packagesToUpdate, $target) : [];
+ 
+             foreach ($currentEntries as $entry) {
+                 $importName = $entry->importName;
+@@ -123,9 +121,7 @@ private function updateImportMapConfig(bool $update, array $packagesToRequire, a
+                     continue;
+                 }
+ 
+-                if ($minimumReleaseAgeEnabled) {
+-                    // Pin the eligible version on a real update; otherwise keep the current
+-                    // version so the release age can neither downgrade nor jump to the latest.
++                if ($checkVersions) {
+                     $updateInfo = $updates[$importName] ?? null;
+                     $version = $updateInfo?->hasUpdate() ? $updateInfo->latestVersion : $entry->version;
+                 } else {
+diff --git a/ImportMap/ImportMapUpdateChecker.php b/ImportMap/ImportMapUpdateChecker.php
+index e544e9783dba3..0b5a32e928053 100644
+--- a/ImportMap/ImportMapUpdateChecker.php
++++ b/ImportMap/ImportMapUpdateChecker.php
+@@ -11,6 +11,7 @@
+ 
+ namespace Symfony\Component\AssetMapper\ImportMap;
+ 
++use Composer\Semver\Semver;
+ use Composer\Semver\VersionParser;
+ use Psr\Clock\ClockInterface;
+ use Psr\Log\LoggerInterface;
+@@ -33,8 +34,6 @@ class ImportMapUpdateChecker
+      */
+     private const NPM_FULL_PACKUMENT_ACCEPT_HEADER = 'application/json';
+ 
+-    private const CREATED_TIME_KEY = 'created';
+-    private const MODIFIED_TIME_KEY = 'modified';
+     private const STABLE_STABILITY = 'stable';
+     private const PRERELEASE_SEPARATOR = '-';
+     private const RELEASE_AGE_MODIFIER_FORMAT = '-%d seconds';
+@@ -60,12 +59,25 @@ public function getMinimumReleaseAge(): int
+         return $this->minimumReleaseAge;
+     }
+ 
++    /**
++     * @param string[]              $packages
++     * @param ImportMapUpdateTarget $target
++     *
++     * @return PackageUpdateInfo[]
++     */
++    public function getAvailableUpdates(array $packages = [] /* , ImportMapUpdateTarget $target = ImportMapUpdateTarget::LATEST */): array
++    {
++        $target = 1 < \func_num_args() ? func_get_arg(1) : ImportMapUpdateTarget::LATEST;
++
++        return $this->findAvailableUpdates($packages, $target);
++    }
++
+     /**
+      * @param string[] $packages
+      *
+      * @return PackageUpdateInfo[]
+      */
+-    public function getAvailableUpdates(array $packages = []): array
++    private function findAvailableUpdates(array $packages, ImportMapUpdateTarget $target): array
+     {
+         $entries = $this->importMapConfigReader->getEntries();
+         $updateInfos = [];
+@@ -95,26 +107,28 @@ public function getAvailableUpdates(array $packages = []): array
+             try {
+                 $metadata = json_decode($response->getContent(), true);
+                 $declaredLatest = $metadata['dist-tags']['latest'] ?? null;
+-                $latestVersion = $this->getLatestVersion($metadata);
++                $boundary = $this->minimumReleaseAge ? ($this->clock?->now() ?? \DateTimeImmutable::createFromTimestamp(time()))->modify(\sprintf(self::RELEASE_AGE_MODIFIER_FORMAT, $this->minimumReleaseAge)) : null;
++                $latestVersion = $this->getLatestVersion($metadata, $entry->version, $target, $boundary);
++                $latestForTarget = $boundary && ImportMapUpdateTarget::LATEST !== $target ? $this->getLatestVersion($metadata, $entry->version, $target) : $declaredLatest;
+ 
+-                // Under a minimum release age, a package can legitimately have no eligible
+-                // version yet: report it as up to date rather than dropping it, so that
+-                // "importmap:outdated" can still name the version being held back.
++                // Keep the installed version when the target or minimum release age excludes every candidate.
+                 if (null === $latestVersion) {
+                     if (null === $declaredLatest) {
+                         continue;
+                     }
+ 
+-                    $this->logger?->warning('No stable version of package "{package}" is older than the configured minimum release age ({age} seconds).', [
+-                        'package' => $entry->getPackageName(),
+-                        'age' => $this->minimumReleaseAge,
+-                    ]);
++                    if ($this->minimumReleaseAge) {
++                        $this->logger?->warning('No stable version of package "{package}" is older than the configured minimum release age ({age} seconds).', [
++                            'package' => $entry->getPackageName(),
++                            'age' => $this->minimumReleaseAge,
++                        ]);
++                    }
+ 
+                     $latestVersion = $entry->version;
+                 }
+ 
+                 $updateInfo->latestVersion = $latestVersion;
+-                $updateInfo->withheldVersion = $declaredLatest !== $latestVersion ? $declaredLatest : null;
++                $updateInfo->withheldVersion = $boundary && $latestForTarget !== $latestVersion ? $latestForTarget : null;
+                 $updateInfo->updateType = $this->getUpdateType($updateInfo->currentVersion, $updateInfo->latestVersion);
+             } catch (\Exception $e) {
+                 throw new \RuntimeException(\sprintf('Unable to get latest version for package "%s".', $entry->getPackageName()), 0, $e);
+@@ -125,9 +139,9 @@ public function getAvailableUpdates(array $packages = []): array
+         return $updateInfos;
+     }
+ 
+-    private function getLatestVersion(array $metadata): ?string
++    private function getLatestVersion(array $metadata, string $currentVersion, ImportMapUpdateTarget $target, ?\DateTimeImmutable $boundary = null): ?string
+     {
+-        if (!$this->minimumReleaseAge) {
++        if (null === $boundary && ImportMapUpdateTarget::LATEST === $target) {
+             return $metadata['dist-tags']['latest'];
+         }
+ 
+@@ -139,26 +153,38 @@ private function getLatestVersion(array $metadata): ?string
+             return null;
+         }
+ 
+-        $boundary = ($this->clock?->now() ?? \DateTimeImmutable::createFromTimestamp(time()))->modify(\sprintf(self::RELEASE_AGE_MODIFIER_FORMAT, $this->minimumReleaseAge));
++        // Composer cannot parse most npm pre-release identifiers (e.g. "canary" or "next"): match version cores only
++        $currentCore = $this->getVersionCore($currentVersion);
++        $constraint = match ($target) {
++            ImportMapUpdateTarget::PATCH => '~'.$currentCore,
++            ImportMapUpdateTarget::MINOR => \sprintf('>=%s <%d.0.0', $currentCore, 1 + (int) ltrim($currentCore, 'v')),
++            ImportMapUpdateTarget::COMPATIBLE => '^'.$currentCore,
++            ImportMapUpdateTarget::LATEST => null,
++        };
+ 
+-        // `time` records a publish timestamp for every version plus the `created`/`modified`
+-        // meta keys, and also keeps unpublished versions that are absent from `versions`.
+         $publishedVersions = $metadata['versions'] ?? [];
+-        $times = $metadata['time'] ?? [];
+-        unset($times[self::CREATED_TIME_KEY], $times[self::MODIFIED_TIME_KEY]);
+-        uksort($times, version_compare(...));
++        $versions = array_keys($publishedVersions);
++        usort($versions, version_compare(...));
+ 
+-        foreach (array_reverse($times, true) as $version => $timestamp) {
+-            if (!isset($publishedVersions[$version])) {
+-                continue; // unpublished/removed version, not installable
+-            }
++        foreach (array_reverse($versions) as $version) {
+             if (version_compare($version, $latest, '>')) {
+                 continue; // never exceed the declared latest stable
+             }
+-            if (!$this->isStableVersion($version)) {
+-                continue; // ignore prereleases (alpha/beta/rc/dev/canary/next/...)
++            if (!$this->isStableVersion($version)
++                && (null !== $boundary || !str_contains($currentVersion, self::PRERELEASE_SEPARATOR) || $this->getVersionCore($currentVersion) !== $this->getVersionCore($version))
++            ) {
++                continue;
++            }
++
++            if (null !== $constraint && !Semver::satisfies($this->getVersionCore($version), $constraint)) {
++                continue;
+             }
+-            if (new \DateTimeImmutable($timestamp) <= $boundary) {
++
++            if (null === $boundary) {
++                return $version;
++            }
++
++            if (isset($metadata['time'][$version]) && new \DateTimeImmutable($metadata['time'][$version]) <= $boundary) {
+                 return $version;
+             }
+         }
+diff --git a/ImportMap/ImportMapUpdateTarget.php b/ImportMap/ImportMapUpdateTarget.php
+new file mode 100644
+index 0000000000000..f52aa935e4d91
+--- /dev/null
++++ b/ImportMap/ImportMapUpdateTarget.php
+@@ -0,0 +1,20 @@
++<?php
++
++/*
++ * This file is part of the Symfony package.
++ *
++ * (c) Fabien Potencier <fabien@symfony.com>
++ *
++ * For the full copyright and license information, please view the LICENSE
++ * file that was distributed with this source code.
++ */
++
++namespace Symfony\Component\AssetMapper\ImportMap;
++
++enum ImportMapUpdateTarget: string
++{
++    case PATCH = 'patch';
++    case MINOR = 'minor';
++    case LATEST = 'latest';
++    case COMPATIBLE = 'compatible';
++}
