@@ -4,6 +4,8 @@ framework:
         paths:
             - assets/
         missing_import_mode: strict
+        # importmap:update skips package versions published less than 3 days ago
+        minimum_release_age: 259200
         excluded_patterns:
             - '*/assets/styles/**/_*.scss'
 

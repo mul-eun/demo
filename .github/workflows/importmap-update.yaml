@@ -1,0 +1,150 @@
+name: "Importmap Update"
+
+# Opens a pull request that updates the JavaScript packages of importmap.php.
+#
+# - "update" runs the application (importmap:update boots the kernel and runs
+#   code from Composer packages) with a read-only token
+# - "pull-request" only applies the resulting diff; it holds the write token
+#   but never runs code from the dependencies
+#
+# The framework.asset_mapper.minimum_release_age option makes importmap:update
+# skip versions published too recently (compromised releases are usually
+# detected and removed within hours or days).
+
+on:
+    schedule:
+        - cron: '23 6 * * 1'
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: importmap-update
+    cancel-in-progress: false
+
+jobs:
+    update:
+        name: "Update importmap.php"
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        outputs:
+            changed: ${{ steps.diff.outputs.changed }}
+            fixes-advisories: ${{ steps.diff.outputs.fixes-advisories }}
+
+        steps:
+            - name: "Checkout code"
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: "Install PHP"
+              uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+              with:
+                  php-version: '8.4'
+                  coverage: none
+
+            - name: "Install dependencies"
+              run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
+
+            - name: "Audit the current packages"
+              run: php bin/console importmap:audit > "$RUNNER_TEMP/audit-before.txt" 2>&1 || true
+
+            - name: "Update the packages"
+              run: php bin/console importmap:update --no-interaction --no-ansi
+
+            - name: "Build the pull request"
+              id: diff
+              run: |
+                  mkdir -p "$RUNNER_TEMP/importmap-update"
+                  git diff --no-ext-diff --no-color -- importmap.php > "$RUNNER_TEMP/importmap-update/importmap.patch"
+                  if [ ! -s "$RUNNER_TEMP/importmap-update/importmap.patch" ]; then
+                      echo "changed=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+
+                  php bin/console importmap:audit > "$RUNNER_TEMP/audit-after.txt" 2>&1 || true
+                  # "security" label only when the update removes at least one advisory
+                  count() { grep -oE '[0-9]+ vulnerabilit' "$1" | grep -oE '[0-9]+' || echo 0; }
+                  before=$(count "$RUNNER_TEMP/audit-before.txt"); after=$(count "$RUNNER_TEMP/audit-after.txt")
+                  echo "fixes-advisories=$([ "$after" -lt "$before" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+                  {
+                      echo 'Runs `php bin/console importmap:update`. Versions newer than'
+                      echo 'the `minimum_release_age` option are skipped.'
+                      echo
+                      echo '## Changes'
+                      echo
+                      echo '```diff'
+                      cat "$RUNNER_TEMP/importmap-update/importmap.patch"
+                      echo '```'
+                      echo
+                      echo '## `importmap:audit` before'
+                      echo
+                      echo '```'
+                      cat "$RUNNER_TEMP/audit-before.txt"
+                      echo '```'
+                      echo
+                      echo '## `importmap:audit` after'
+                      echo
+                      echo '```'
+                      cat "$RUNNER_TEMP/audit-after.txt"
+                      echo '```'
+                  } > "$RUNNER_TEMP/importmap-update/body.md"
+
+            - name: "Upload the pull request"
+              if: steps.diff.outputs.changed == 'true'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: importmap-update
+                  path: ${{ runner.temp }}/importmap-update/
+                  retention-days: 1
+
+    pull-request:
+        name: "Open the pull request"
+        needs: update
+        if: needs.update.outputs.changed == 'true'
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            contents: write
+            pull-requests: write
+            # starts the CI workflows: pull requests opened with GITHUB_TOKEN
+            # don't trigger "pull_request" workflows
+            actions: write
+
+        steps:
+            - name: "Checkout code"
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: "Download the pull request"
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: importmap-update
+                  path: ${{ runner.temp }}/importmap-update
+
+            - name: "Apply the changes"
+              run: git apply --include=importmap.php "$RUNNER_TEMP/importmap-update/importmap.patch"
+
+            - name: "Create or update the pull request"
+              id: pr
+              uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+              with:
+                  branch: automation/importmap-update
+                  delete-branch: true
+                  add-paths: importmap.php
+                  commit-message: Update importmap dependencies
+                  title: Update importmap dependencies
+                  body-path: ${{ runner.temp }}/importmap-update/body.md
+                  labels: ${{ needs.update.outputs.fixes-advisories == 'true' && 'security' || '' }}
+
+            - name: "Run CI on the pull request"
+              if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  for workflow in tests.yaml lint.yaml; do
+                      gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref automation/importmap-update
+                  done

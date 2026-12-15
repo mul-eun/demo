@@ -2,6 +2,8 @@ name: "Tests"
 
 on:
     pull_request:
+    # lets the importmap-update workflow run CI on its pull requests
+    workflow_dispatch:
     push:
         branches:
             - main
